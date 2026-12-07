@@ -26,7 +26,7 @@ HEADING_RE = re.compile(
         (?:chapter|chap\.?|ch\.?|episode|ep\.?|volume|vol\.?|book|part)\s*[\dIVXLCDM]+\b.*
       | (?:prologue|epilogue|interlude|afterword|foreword|side\s+story|extra\s+chapter)\b.*
       | 第\s*[\d一二三四五六七八九十百千零〇两]+\s*[章节回卷].*
-      | \d{1,4}\s*[:.\-–—]\s*[^\s\d].*
+      | \d{1,4}\s*(?:[:\-–—]\s*\S|\.\s+\S).*      # "23: 2 years", "12. Title" (not "3.5 million")
     )$""",
     re.IGNORECASE | re.VERBOSE,
 )

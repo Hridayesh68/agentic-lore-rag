@@ -81,7 +81,10 @@ def split_paragraphs(text: str) -> list[str]:
 
 
 def split_sentences(paragraph: str) -> list[str]:
-    parts = re.split(r"(?<=[.!?…][\"'”’)\]]?)\s+(?=[\"'“‘(\[]?[A-Z0-9])", paragraph)
+    parts = re.split(
+        r"(?:(?<=[.!?…])|(?<=[.!?…][\"'”’)\]]))\s+(?=[\"'“‘(\[]?[A-Z0-9])",
+        paragraph,
+    )
     return [p for p in parts if p.strip()]
 
 

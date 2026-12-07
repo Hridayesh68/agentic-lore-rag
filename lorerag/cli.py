@@ -1,0 +1,231 @@
+"""Terminal CLI for Agentic Lore-RAG (Phase 1: Universal Ingestion + Generation)."""
+
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+from pathlib import Path
+
+from lorerag import generator, llm
+from lorerag.chunker import build_chunks
+from lorerag.ingest import FORMATS, load_source
+from lorerag.models import count_words
+from lorerag.textclean import slugify
+
+NOVELS_ROOT = Path.home() / "Novels"
+
+
+def _prompt(label: str, default: str = "") -> str:
+    suffix = f" [{default}]" if default else ""
+    val = input(f"{label}{suffix}: ").strip()
+    return val if val else default
+
+
+def _parse_paths_input(raw: str) -> list[str]:
+    # Allow quoting or space/comma-separated paths, while preserving spaces inside quoted paths
+    raw = raw.strip()
+    if (raw.startswith('"') and raw.endswith('"')) or (raw.startswith("'") and raw.endswith("'")):
+        return [raw[1:-1]]
+    return [raw]
+
+
+def _print_report(doc, chunks) -> None:
+    print(f"\nLoaded: {doc.title} ({doc.fmt})")
+    for k, v in doc.report.items():
+        print(f"  {k}: {v}")
+    counts = [c.words for c in chunks]
+    print(f"  Planned chapters: {len(chunks)} (word counts: {counts})")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="lorerag",
+        description="Agentic Lore-RAG: convert FictionLab/SillyTavern/JSON/TXT novels into clean chapters.",
+    )
+    p.add_argument(
+        "inputs",
+        nargs="*",
+        help="Input file(s) or folder (FictionLab JSON, SillyTavern JSON/JSONL, generic JSON, TXT file or folder)",
+    )
+    p.add_argument("--format", choices=FORMATS, default="auto", help="Force input format (default: auto)")
+    p.add_argument("--name", help="Story/output folder name (default: derived from source)")
+    p.add_argument("--out", help="Custom output directory (default: ~/Novels/<name>/chapters)")
+    p.add_argument("--chapters", type=int, default=None, help="Number of chapters to generate (0 = all)")
+    p.add_argument("--min-words", type=int, default=None, help="Minimum words per chapter (default: 1000)")
+    p.add_argument("--max-words", type=int, default=None, help="Maximum words per chapter (default: 1500)")
+    p.add_argument(
+        "--mode",
+        choices=["fast", "ai", "ai-batch"],
+        default=None,
+        help="fast (Python clean), ai (Ollama with review pause), or ai-batch (Ollama unattended)",
+    )
+    p.add_argument("--ai-title", action="store_true", help="In fast mode, ask local Ollama for chapter titles")
+    p.add_argument("--pov", choices=["auto", "first", "keep"], default="auto", help="POV conversion (default: auto)")
+    p.add_argument("--rechunk", action="store_true", help="Ignore natural TXT chapter breaks and re-chunk by word count")
+    p.add_argument("--no-dedupe", action="store_true", help="Keep retried/duplicate chat turns")
+    p.add_argument("--recursive", action="store_true", help="Scan TXT folder recursively")
+    p.add_argument("--model", default=llm.DEFAULT_MODEL, help=f"Ollama model (default: {llm.DEFAULT_MODEL})")
+    p.add_argument("--ollama-url", default=llm.DEFAULT_URL, help=f"Ollama base URL (default: {llm.DEFAULT_URL})")
+    p.add_argument("--overwrite", action="store_true", help="Overwrite existing chapter files")
+    p.add_argument("--inspect", action="store_true", help="Only parse, chunk, and print stats (no generation)")
+    p.add_argument("--non-interactive", action="store_true", help="Run without interactive prompts")
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+
+    print("=" * 64)
+    print("  Agentic Lore-RAG — Universal Novel Pipeline (Phase 1)")
+    print("=" * 64)
+
+    raw_inputs = args.inputs
+    if not raw_inputs:
+        if args.non_interactive:
+            print("Error: input path required in --non-interactive mode.", file=sys.stderr)
+            return 1
+        raw_inputs = _parse_paths_input(_prompt("Path to JSON / JSONL / TXT file or chapter folder"))
+
+    try:
+        doc = load_source(
+            raw_inputs,
+            fmt=args.format,
+            dedupe=not args.no_dedupe,
+            recursive=args.recursive,
+        )
+    except Exception as exc:
+        print(f"Error loading input: {exc}", file=sys.stderr)
+        return 1
+
+    min_words = args.min_words
+    if min_words is None:
+        min_words = 1000 if args.non_interactive or args.inspect else int(_prompt("Minimum words per chapter", "1000"))
+
+    max_words = args.max_words
+    if max_words is None:
+        max_words = 1500 if args.non_interactive or args.inspect else int(_prompt("Maximum words per chapter", "1500"))
+
+    chunks = build_chunks(
+        doc,
+        min_words=min_words,
+        max_words=max_words,
+        respect_chapters=not args.rechunk,
+    )
+    _print_report(doc, chunks)
+
+    if args.inspect:
+        return 0
+
+    default_slug = slugify(doc.title)
+    if args.out:
+        out_dir = Path(os.path.expanduser(args.out)).resolve()
+    else:
+        story_name = args.name or (default_slug if args.non_interactive else _prompt("Story / output folder name", default_slug))
+        out_dir = NOVELS_ROOT / slugify(story_name) / "chapters"
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    if args.chapters is not None:
+        num_chapters = len(chunks) if args.chapters <= 0 else min(args.chapters, len(chunks))
+    elif args.non_interactive:
+        num_chapters = len(chunks)
+    else:
+        ch_in = _prompt(f"Number of chapters to generate (1-{len(chunks)} or 'all')", "all").lower()
+        num_chapters = len(chunks) if ch_in in ("all", "a", "") else min(max(1, int(ch_in)), len(chunks))
+
+    mode = args.mode
+    if not mode:
+        if args.non_interactive:
+            mode = "fast"
+        else:
+            print("\nSelect Mode:")
+            print("  [1] fast     — Python auto-clean (strip markup, 1st-person POV, optional AI title)")
+            print("  [2] ai       — Local Ollama rewrite (pause after each chapter for review)")
+            print("  [3] ai-batch — Local Ollama rewrite (generate ALL chapters unattended)")
+            m_in = _prompt("Mode (1, 2, or 3)", "3").lower()
+            mode = {"1": "fast", "fast": "fast", "2": "ai", "ai": "ai"}.get(m_in, "ai-batch")
+
+    is_batch = (mode == "ai-batch") or args.non_interactive
+    is_ai = mode in ("ai", "ai-batch")
+
+    use_ai_title = args.ai_title
+    if mode == "fast" and not is_batch and not args.ai_title:
+        use_ai_title = _prompt("Ask local Ollama for chapter titles? (y/n)", "n").lower() in ("y", "yes")
+
+    print(f"\nOutput folder: {out_dir}")
+    print(f"Mode: {mode} | Chapters: {num_chapters} | Words: {min_words}-{max_words} | POV: {args.pov}\n")
+
+    generated: list[Path] = []
+    short_warnings: list[tuple[int, int]] = []
+
+    for chunk in chunks[:num_chapters]:
+        ch_num = chunk.index
+        out_file = out_dir / f"chapter_{ch_num:02d}.txt"
+
+        if out_file.exists() and not args.overwrite:
+            existing_wc = count_words(out_file.read_text(encoding="utf-8"))
+            if existing_wc >= min_words:
+                print(f"[Chapter {ch_num:02d}] Already exists ({existing_wc} words): {out_file}")
+                if is_batch or _prompt("Skip existing chapter? (y/n)", "y").lower() in ("y", "yes"):
+                    generated.append(out_file)
+                    continue
+
+        while True:
+            print(f"[Chapter {ch_num:02d}/{num_chapters:02d}] Source chunk: {chunk.words} words...")
+            if not is_ai:
+                chapter_text = generator.generate_fast(
+                    chunk,
+                    ai_title=use_ai_title,
+                    model=args.model,
+                    base_url=args.ollama_url,
+                    convert_pov=args.pov,
+                )
+                wc = count_words(chapter_text)
+            else:
+                try:
+                    chapter_text, wc = generator.generate_ai(
+                        chunk,
+                        min_words=min_words,
+                        max_words=max_words,
+                        model=args.model,
+                        base_url=args.ollama_url,
+                        pov_mode=args.pov,
+                    )
+                except llm.OllamaError as exc:
+                    print(f"Error: {exc}", file=sys.stderr)
+                    return 1
+
+                if wc < min_words:
+                    if is_batch:
+                        print(f"  Note: Chapter {ch_num:02d} saved at {wc} words (< {min_words} min) — continuing batch.")
+                        short_warnings.append((ch_num, wc))
+                    else:
+                        print(f"  Warning: Chapter {ch_num:02d} has {wc} words (below {min_words}).")
+                        choice = input("  [a] accept & save | [r] regenerate | [s] skip: ").strip().lower()
+                        if choice == "r":
+                            continue
+                        if choice == "s":
+                            break
+
+            out_file.write_text(chapter_text, encoding="utf-8")
+            generated.append(out_file)
+            print(f"  Saved: {out_file} ({wc} words)")
+
+            if is_batch or ch_num == num_chapters:
+                break
+
+            action = input("  Press [Enter] to continue, [r] to regenerate, or [q] to quit: ").strip().lower()
+            if action == "r":
+                continue
+            if action == "q":
+                print(f"\nStopped after Chapter {ch_num:02d}. Files saved in {out_dir}")
+                return 0
+            break
+
+    print("\n" + "=" * 64)
+    print(f"Done! Generated {len(generated)} chapter(s) in:\n  {out_dir}")
+    if short_warnings:
+        warn_str = ", ".join(f"Ch {c:02d} ({w}w)" for c, w in short_warnings)
+        print(f"Chapters below {min_words}-word target: {warn_str}")
+    print("=" * 64)
+    return 0
