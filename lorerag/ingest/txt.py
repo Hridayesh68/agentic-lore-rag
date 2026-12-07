@@ -78,8 +78,6 @@ def split_into_chapters(text: str) -> list[tuple[str | None, str]]:
             body = _drop_repeated_title(title, paragraphs[start + 1 : end])
             if body:
                 chapters.append((title, "\n\n".join(body)))
-            elif chapters and chapters[-1][0] is None:
-                continue
         # Reject false positives (numbered lists etc.): real chapters are long.
         bodies = [count_words(b) for _, b in chapters]
         if bodies and sum(bodies) / len(bodies) >= 300:
