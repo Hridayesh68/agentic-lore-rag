@@ -1,0 +1,40 @@
+# ---------------------------------------------------------------------------
+# Whitelist strategy: ~/Novels also holds private novels, chat exports and
+# generated chapters. Ignore EVERYTHING at the root, then opt-in project files.
+# This guarantees story data / adult content / outputs never get pushed.
+# ---------------------------------------------------------------------------
+/*
+
+!/.gitignore
+!/README.md
+!/run.sh
+!/pyproject.toml
+!/lorerag/
+!/tests/
+!/legacy/
+!/docs/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Environments & secrets
+.venv/
+venv/
+.env
+.env.*
+
+# Local vector DB / models / training artifacts (later phases)
+qdrant_db/
+*.gguf
+*.safetensors
+checkpoints/
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
