@@ -34,9 +34,33 @@ A local-first pipeline that converts **FictionLab** JSON exports, **SillyTavern*
 - **Tech:** Python 3 standard library only (`json`, `re`, `difflib`, `urllib`, `argparse`, `unittest`) + local Ollama HTTP API (`http://127.0.0.1:11434`). Zero external pip dependencies required for Phase 1.
 - **Process:** `load_source()` → `collapse_retries()` → `build_chunks()` → `generate_fast()` / `generate_ai()` → `~/Novels/<story_name>/chapters/chapter_XX.txt`.
 
+### Phase 2: Embedded Qdrant Lorebook & Rolling Chapter Memory *(Completed)*
+**What changed:**
+- Added `lorerag/rag/embeddings.py`: Supports local Ollama `/api/embed` (`nomic-embed-text`) with automatic fallback to a deterministic 384-dim `LocalHashEmbedder` so vector search works offline or without pulling extra models.
+- Added `lorerag/rag/store.py` (`LoreStore`): Embedded local Qdrant (`qdrant_db/`) with two story-scoped collections:
+  - `lorebook`: Stores characters, cultivation realms/magic rules, sects, locations, and world premises. Imports **SillyTavern World Info JSON** (`{"entries": ...}`), generic lore JSON, and FictionLab/SillyTavern scenario metadata.
+  - `chapter_memory`: Stores per-chapter summaries + active characters after each chapter finishes, so Chapter `N+1` always knows Chapters `1..N`.
+- Hybrid retrieval combines cosine vector similarity with SillyTavern-style keyword triggers and caps injected context at ~850 words (~1,150 tokens) to fit cleanly inside `stheno-8k`'s 8K window.
+
+**Tech & Process Used (Phase 2):**
+- **Tech:** `qdrant-client` (embedded local disk mode), Ollama `/api/embed` (`nomic-embed-text`) + 384-dim local hash embedder fallback.
+- **Process:** `seed_from_source_doc()` / `import_lorebook_json()` → `query_lore()` + `query_chapter_memory()` → `format_context_bundle(max_words=850)`.
+
+### Phase 3: Cyclic LangGraph Pipeline *(Completed)*
+**What changed:**
+- Added `lorerag/graph/state.py` (`ChapterState`) and `lorerag/graph/pipeline.py` (`compile_chapter_graph()`), replacing the linear generation loop with a 5-node cyclic `StateGraph`:
+  1. `extract_entities`: Pulls characters, sects, realms, and locations from the current chunk.
+  2. `retrieve_lore`: Queries Qdrant `lorebook` + `chapter_memory` and weaves them into the prompt as subtle continuity reminders (never wiki dumps).
+  3. `draft_chapter`: Calls local Ollama (`stheno-8k:latest`) with the uncensored 1st-person prompt and opening-scene anchor.
+  4. `verify_chapter` *(cyclic edge)*: Checks `word_count >= min_words`, opening-scene preservation, and zero JSON/role leakage; loops back to `draft_chapter` (up to 3 attempts) with specific fix instructions if any check fails.
+  5. `update_memory`: Summarizes the finished chapter and upserts it into Qdrant `chapter_memory` before the next chapter begins.
+- Wired `--lorebook`, `--db`, `--embed-model`, and `--no-rag` into `lorerag/cli.py` and updated `./run.sh` to auto-use `.venv/bin/python`.
+
+**Tech & Process Used (Phase 3):**
+- **Tech:** `langgraph` (`StateGraph`, conditional cyclic edges), local Ollama (`stheno-8k:latest`).
+- **Process:** `START` → `extract_entities` → `retrieve_lore` → `draft_chapter` → `verify_chapter` ↔ (`draft_chapter` on retry) → `update_memory` → `END`.
+
 ### Upcoming Phases
-- **Phase 2:** Embedded **Qdrant** vector store + local embeddings (`nomic-embed-text`) for Lorebooks and rolling Chapter Memory.
-- **Phase 3:** Cyclic **LangGraph** state machine (`extract_entities` → `retrieve_lore` → `draft_chapter` → `verify_chapter` → `update_memory`).
 - **Phase 4:** Async **FastAPI** OpenAI-compatible streaming backend connected to **SillyTavern**.
 - **Phase 5:** **Unsloth QLoRA** fine-tuning notebook for Colab Pro (L4/T4) on Wuxia/Xianxia/magic-system datasets → GGUF export to Ollama.
 

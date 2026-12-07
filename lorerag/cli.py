@@ -1,4 +1,4 @@
-"""Terminal CLI for Agentic Lore-RAG (Phase 1: Universal Ingestion + Generation)."""
+"""Terminal CLI for Agentic Lore-RAG (Phases 1-3: Ingestion + Qdrant RAG + LangGraph)."""
 
 from __future__ import annotations
 
@@ -23,7 +23,6 @@ def _prompt(label: str, default: str = "") -> str:
 
 
 def _parse_paths_input(raw: str) -> list[str]:
-    # Allow quoting or space/comma-separated paths, while preserving spaces inside quoted paths
     raw = raw.strip()
     if (raw.startswith('"') and raw.endswith('"')) or (raw.startswith("'") and raw.endswith("'")):
         return [raw[1:-1]]
@@ -41,7 +40,7 @@ def _print_report(doc, chunks) -> None:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="lorerag",
-        description="Agentic Lore-RAG: convert FictionLab/SillyTavern/JSON/TXT novels into clean chapters.",
+        description="Agentic Lore-RAG: FictionLab/SillyTavern/JSON/TXT -> Qdrant Lore-RAG -> LangGraph chapters.",
     )
     p.add_argument(
         "inputs",
@@ -58,13 +57,20 @@ def build_parser() -> argparse.ArgumentParser:
         "--mode",
         choices=["fast", "ai", "ai-batch"],
         default=None,
-        help="fast (Python clean), ai (Ollama with review pause), or ai-batch (Ollama unattended)",
+        help="fast (Python clean), ai (LangGraph + Ollama with review pause), or ai-batch (unattended)",
     )
     p.add_argument("--ai-title", action="store_true", help="In fast mode, ask local Ollama for chapter titles")
     p.add_argument("--pov", choices=["auto", "first", "keep"], default="auto", help="POV conversion (default: auto)")
     p.add_argument("--rechunk", action="store_true", help="Ignore natural TXT chapter breaks and re-chunk by word count")
     p.add_argument("--no-dedupe", action="store_true", help="Keep retried/duplicate chat turns")
     p.add_argument("--recursive", action="store_true", help="Scan TXT folder recursively")
+
+    # Phase 2 & 3 (Qdrant RAG + LangGraph)
+    p.add_argument("--lorebook", help="Path to SillyTavern World Info JSON or custom lore JSON")
+    p.add_argument("--db", help="Path to Qdrant storage folder (default: ~/Novels/<name>/qdrant_db)")
+    p.add_argument("--embed-model", default="nomic-embed-text", help="Ollama embedding model (default: nomic-embed-text)")
+    p.add_argument("--no-rag", action="store_true", help="Disable Qdrant Lore-RAG and chapter memory")
+
     p.add_argument("--model", default=llm.DEFAULT_MODEL, help=f"Ollama model (default: {llm.DEFAULT_MODEL})")
     p.add_argument("--ollama-url", default=llm.DEFAULT_URL, help=f"Ollama base URL (default: {llm.DEFAULT_URL})")
     p.add_argument("--overwrite", action="store_true", help="Overwrite existing chapter files")
@@ -73,11 +79,49 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+def _init_rag(args: argparse.Namespace, doc, story_slug: str, out_dir: Path):
+    """Initialize Qdrant LoreStore + LangGraph compiled graph if enabled."""
+    if args.no_rag:
+        return None, None
+    try:
+        from lorerag.graph import compile_chapter_graph
+        from lorerag.rag import LoreStore
+    except ImportError as exc:
+        print(f"Note: RAG dependencies not installed ({exc}). Running without Qdrant/LangGraph.")
+        return None, None
+
+    db_path = Path(os.path.expanduser(args.db)).resolve() if args.db else out_dir.parent / "qdrant_db"
+    store = LoreStore(
+        db_path=db_path,
+        story_id=story_slug,
+        embed_model=args.embed_model,
+        ollama_url=args.ollama_url,
+    )
+    seeded = store.seed_from_source_doc(doc)
+
+    lore_path = args.lorebook
+    if not lore_path and not args.non_interactive and not args.inspect:
+        maybe = _prompt("Optional SillyTavern World Info / Lorebook JSON (Enter to skip)", "")
+        lore_path = maybe or None
+
+    imported = 0
+    if lore_path:
+        lp = Path(os.path.expanduser(lore_path)).resolve()
+        if lp.is_file():
+            imported = store.import_lorebook_json(lp)
+        else:
+            print(f"Warning: Lorebook not found: {lp}")
+
+    print(f"  Qdrant RAG: {db_path} (embedder: {store.embed_backend}, seeded: {seeded}, imported: {imported})")
+    graph = compile_chapter_graph(store)
+    return store, graph
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
 
     print("=" * 64)
-    print("  Agentic Lore-RAG — Universal Novel Pipeline (Phase 1)")
+    print("  Agentic Lore-RAG — Universal Novel Pipeline (Phases 1-3)")
     print("=" * 64)
 
     raw_inputs = args.inputs
@@ -120,9 +164,11 @@ def main(argv: list[str] | None = None) -> int:
     default_slug = slugify(doc.title)
     if args.out:
         out_dir = Path(os.path.expanduser(args.out)).resolve()
+        story_slug = slugify(args.name or default_slug)
     else:
         story_name = args.name or (default_slug if args.non_interactive else _prompt("Story / output folder name", default_slug))
-        out_dir = NOVELS_ROOT / slugify(story_name) / "chapters"
+        story_slug = slugify(story_name)
+        out_dir = NOVELS_ROOT / story_slug / "chapters"
     out_dir.mkdir(parents=True, exist_ok=True)
 
     if args.chapters is not None:
@@ -140,8 +186,8 @@ def main(argv: list[str] | None = None) -> int:
         else:
             print("\nSelect Mode:")
             print("  [1] fast     — Python auto-clean (strip markup, 1st-person POV, optional AI title)")
-            print("  [2] ai       — Local Ollama rewrite (pause after each chapter for review)")
-            print("  [3] ai-batch — Local Ollama rewrite (generate ALL chapters unattended)")
+            print("  [2] ai       — LangGraph + Qdrant RAG + Ollama (pause after each chapter)")
+            print("  [3] ai-batch — LangGraph + Qdrant RAG + Ollama (generate ALL chapters unattended)")
             m_in = _prompt("Mode (1, 2, or 3)", "3").lower()
             mode = {"1": "fast", "fast": "fast", "2": "ai", "ai": "ai"}.get(m_in, "ai-batch")
 
@@ -151,6 +197,8 @@ def main(argv: list[str] | None = None) -> int:
     use_ai_title = args.ai_title
     if mode == "fast" and not is_batch and not args.ai_title:
         use_ai_title = _prompt("Ask local Ollama for chapter titles? (y/n)", "n").lower() in ("y", "yes")
+
+    store, graph = _init_rag(args, doc, story_slug, out_dir) if is_ai else (None, None)
 
     print(f"\nOutput folder: {out_dir}")
     print(f"Mode: {mode} | Chapters: {num_chapters} | Words: {min_words}-{max_words} | POV: {args.pov}\n")
@@ -163,10 +211,23 @@ def main(argv: list[str] | None = None) -> int:
         out_file = out_dir / f"chapter_{ch_num:02d}.txt"
 
         if out_file.exists() and not args.overwrite:
-            existing_wc = count_words(out_file.read_text(encoding="utf-8"))
+            existing_text = out_file.read_text(encoding="utf-8")
+            existing_wc = count_words(existing_text)
             if existing_wc >= min_words:
                 print(f"[Chapter {ch_num:02d}] Already exists ({existing_wc} words): {out_file}")
                 if is_batch or _prompt("Skip existing chapter? (y/n)", "y").lower() in ("y", "yes"):
+                    if store is not None:
+                        from lorerag.graph.pipeline import _summarize_fallback, extract_entities_from_text
+                        from lorerag.rag import ChapterMemory
+                        first_line = (existing_text.splitlines()[0] if existing_text.splitlines() else f"Chapter {ch_num}").strip()
+                        store.upsert_chapter_memory(
+                            ChapterMemory(
+                                chapter_num=ch_num,
+                                title=first_line,
+                                summary=_summarize_fallback(existing_text, ch_num, first_line),
+                                characters=extract_entities_from_text(existing_text),
+                            )
+                        )
                     generated.append(out_file)
                     continue
 
@@ -183,14 +244,29 @@ def main(argv: list[str] | None = None) -> int:
                 wc = count_words(chapter_text)
             else:
                 try:
-                    chapter_text, wc = generator.generate_ai(
-                        chunk,
-                        min_words=min_words,
-                        max_words=max_words,
-                        model=args.model,
-                        base_url=args.ollama_url,
-                        pov_mode=args.pov,
-                    )
+                    if graph is not None:
+                        result = graph.invoke({
+                            "story_id": story_slug,
+                            "chunk": chunk,
+                            "min_words": min_words,
+                            "max_words": max_words,
+                            "pov_mode": args.pov,
+                            "model": args.model,
+                            "ollama_url": args.ollama_url,
+                            "max_attempts": 3,
+                            "fast_mode": False,
+                        })
+                        chapter_text = result["draft"]
+                        wc = result["word_count"]
+                    else:
+                        chapter_text, wc = generator.generate_ai(
+                            chunk,
+                            min_words=min_words,
+                            max_words=max_words,
+                            model=args.model,
+                            base_url=args.ollama_url,
+                            pov_mode=args.pov,
+                        )
                 except llm.OllamaError as exc:
                     print(f"Error: {exc}", file=sys.stderr)
                     return 1

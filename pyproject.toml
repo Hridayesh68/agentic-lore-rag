@@ -12,8 +12,7 @@ requires-python = ">=3.10"
 dependencies = []
 
 [project.optional-dependencies]
-# Filled in by later phases.
-rag = []
+rag = ["qdrant-client>=1.12", "langgraph>=1.0"]
 server = []
 
 [project.scripts]
