@@ -26,6 +26,7 @@ import math
 from dataclasses import dataclass, field
 
 from lorerag.models import DIRECTION, Chunk, SourceDocument, count_words
+from lorerag.state import segment_hash
 from lorerag.textclean import is_scene_break, split_paragraphs, split_sentences
 
 SOFT_MIN_RATIO = 0.6      # natural chapters / tails below min*0.6 are merged
@@ -40,6 +41,7 @@ class _Unit:
     score: int
     chapter_title: str | None = None
     ref: str = ""
+    seg_hash: str = ""
     notes: list[str] = field(default_factory=list)
 
 
@@ -80,7 +82,8 @@ def _explode(doc: SourceDocument, max_words: int) -> tuple[list[_Unit], int]:
             elif is_scene_break(pieces[j - 1][0]):
                 score = 2
             unit = _Unit(text=text, words=count_words(text), score=score,
-                         chapter_title=seg.chapter_title, ref=seg.source_ref)
+                         chapter_title=seg.chapter_title, ref=seg.source_ref,
+                         seg_hash=segment_hash(seg.text) if j == 0 else "")
             if j == 0 and pending:
                 unit.notes, pending = pending, []
             units.append(unit)
@@ -194,8 +197,12 @@ def _to_chunk(index: int, units: list[_Unit]) -> Chunk:
     prose = "\n\n".join(texts)
     notes = [n for u in units for n in u.notes]
     refs = list(dict.fromkeys(u.ref for u in units if u.ref))
+    hashes = list(dict.fromkeys(u.seg_hash for u in units if u.seg_hash))
     title = next((u.chapter_title for u in units if u.chapter_title), None)
-    return Chunk(index=index, prose=prose, notes=notes, words=count_words(prose), title_hint=title, source_refs=refs)
+    return Chunk(
+        index=index, prose=prose, notes=notes, words=count_words(prose),
+        title_hint=title, source_refs=refs, segment_hashes=hashes,
+    )
 
 
 def build_chunks(
@@ -203,6 +210,7 @@ def build_chunks(
     min_words: int = 1000,
     max_words: int = 1500,
     respect_chapters: bool = True,
+    start_index: int = 1,
 ) -> list[Chunk]:
     if max_words < min_words:
         max_words = min_words + 500
@@ -215,4 +223,4 @@ def build_chunks(
             for u in units:
                 u.score = min(u.score, 2)
         groups = _pack_greedy(units, min_words, max_words)
-    return [_to_chunk(i, g) for i, g in enumerate((g for g in groups if g), start=1)]
+    return [_to_chunk(i, g) for i, g in enumerate((g for g in groups if g), start=start_index)]

@@ -68,6 +68,7 @@ class Chunk:
     words: int
     title_hint: str | None = None
     source_refs: list[str] = field(default_factory=list)
+    segment_hashes: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict:
         return asdict(self)

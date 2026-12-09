@@ -11,6 +11,7 @@ from lorerag import generator, llm
 from lorerag.chunker import build_chunks
 from lorerag.ingest import FORMATS, load_source
 from lorerag.models import count_words
+from lorerag.state import ProjectState, filter_unprocessed_segments
 from lorerag.textclean import slugify
 
 NOVELS_ROOT = Path.home() / "Novels"
@@ -80,7 +81,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     p.add_argument("--model", default=llm.DEFAULT_MODEL, help=f"Ollama model (default: {llm.DEFAULT_MODEL})")
     p.add_argument("--ollama-url", default=llm.DEFAULT_URL, help=f"Ollama base URL (default: {llm.DEFAULT_URL})")
-    p.add_argument("--overwrite", action="store_true", help="Overwrite existing chapter files")
+    p.add_argument("--overwrite", action="store_true", help="Overwrite existing chapter files and ignore saved state")
+    p.add_argument("--from-chapter", type=int, default=None, help="Only generate from chapter N onward (1-based)")
     p.add_argument("--inspect", action="store_true", help="Only parse, chunk, and print stats (no generation)")
     p.add_argument("--non-interactive", action="store_true", help="Run without interactive prompts")
     return p
@@ -202,25 +204,48 @@ def main(argv: list[str] | None = None) -> int:
     if max_words is None:
         max_words = 1500 if args.non_interactive or args.inspect else int(_prompt("Maximum words per chapter", "1500"))
 
+    default_slug = slugify(doc.title)
+    if args.out:
+        out_dir = Path(os.path.expanduser(args.out)).resolve()
+        story_slug = slugify(args.name or default_slug)
+        project_dir = out_dir.parent
+    else:
+        story_name = args.name or (default_slug if args.non_interactive else _prompt("Story / output folder name", default_slug))
+        story_slug = slugify(story_name)
+        project_dir = NOVELS_ROOT / story_slug
+        out_dir = project_dir / "chapters"
+
+    # Incremental state: skip already-covered segments from earlier JSON exports unless --overwrite
+    state = ProjectState.load(project_dir, story_slug)
+    start_index = 1
+    if not args.overwrite and state.processed_hashes:
+        filtered_doc, skipped_segs = filter_unprocessed_segments(doc, state)
+        if skipped_segs > 0:
+            print(f"\n[Incremental] Found existing project '{story_slug}' (last saved: Chapter {state.last_chapter_num:02d}).")
+            print(f"[Incremental] Skipped {skipped_segs} already-covered narrative segment(s).")
+            if not filtered_doc.narrative:
+                print("[Incremental] No new narrative content in this export — everything is already up to date!")
+                return 0
+            doc = filtered_doc
+            start_index = state.last_chapter_num + 1
+
     chunks = build_chunks(
         doc,
         min_words=min_words,
         max_words=max_words,
         respect_chapters=not args.rechunk,
+        start_index=start_index,
     )
+    if args.from_chapter is not None and args.from_chapter > 1:
+        chunks = [c for c in chunks if c.index >= args.from_chapter]
     _print_report(doc, chunks)
 
     if args.inspect:
         return 0
+    if not chunks:
+        print("No chapters to generate.")
+        return 0
 
-    default_slug = slugify(doc.title)
-    if args.out:
-        out_dir = Path(os.path.expanduser(args.out)).resolve()
-        story_slug = slugify(args.name or default_slug)
-    else:
-        story_name = args.name or (default_slug if args.non_interactive else _prompt("Story / output folder name", default_slug))
-        story_slug = slugify(story_name)
-        out_dir = NOVELS_ROOT / story_slug / "chapters"
     out_dir.mkdir(parents=True, exist_ok=True)
 
     if args.chapters is not None:
@@ -258,7 +283,7 @@ def main(argv: list[str] | None = None) -> int:
     generated: list[Path] = []
     short_warnings: list[tuple[int, int]] = []
 
-    for chunk in chunks[:num_chapters]:
+    for pos, chunk in enumerate(chunks[:num_chapters], start=1):
         ch_num = chunk.index
         out_file = out_dir / f"chapter_{ch_num:02d}.txt"
 
@@ -284,7 +309,7 @@ def main(argv: list[str] | None = None) -> int:
                     continue
 
         while True:
-            print(f"[Chapter {ch_num:02d}/{num_chapters:02d}] Source chunk: {chunk.words} words...")
+            print(f"[Chapter {ch_num:02d}] ({pos}/{num_chapters}) Source chunk: {chunk.words} words...")
             if not is_ai:
                 chapter_text = generator.generate_fast(
                     chunk,
@@ -336,6 +361,8 @@ def main(argv: list[str] | None = None) -> int:
                             break
 
             out_file.write_text(chapter_text, encoding="utf-8")
+            state.record_chapter(ch_num, out_file, wc, chunk.segment_hashes)
+            state.save(project_dir)
             generated.append(out_file)
             print(f"  Saved: {out_file} ({wc} words)")
 

@@ -28,7 +28,8 @@ A local-first pipeline that converts **FictionLab** JSON exports, **SillyTavern*
   - `fast`: Pure Python cleaning + POV conversion + Python or optional Ollama title.
   - `ai`: Local Ollama (`stheno-8k:latest`) uncensored 1st-person rewrite with opening-scene anchor, word-count enforcement, and manual review pause.
   - `ai-batch`: Unattended batch generation for all selected chapters without prompts.
-- Added `./run.sh` single launcher script, `.gitignore` whitelist (keeps private novels/outputs out of Git), and unit tests (`tests/test_phase1.py`).
+- Added `--from-chapter` and automatic **incremental JSON state tracking** (`lorerag/state.py`, `.lorerag_state.json`): re-exporting an updated FictionLab/SillyTavern JSON with old + new messages under the same `--name` automatically skips all already-covered turns and continues numbering from `chapter_{N+1:02d}.txt`.
+- Added `./run.sh` single launcher script, `.gitignore` whitelist (keeps private novels/outputs out of Git), and unit tests (`tests/`).
 
 **Tech & Process Used (Phase 1):**
 - **Tech:** Python 3 standard library only (`json`, `re`, `difflib`, `urllib`, `argparse`, `unittest`) + local Ollama HTTP API (`http://127.0.0.1:11434`). Zero external pip dependencies required for Phase 1.
