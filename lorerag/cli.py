@@ -212,7 +212,7 @@ def main(argv: list[str] | None = None) -> int:
     else:
         story_name = args.name or (default_slug if args.non_interactive else _prompt("Story / output folder name", default_slug))
         story_slug = slugify(story_name)
-        project_dir = NOVELS_ROOT / story_slug
+        project_dir = NOVELS_ROOT / "outputs" / story_slug
         out_dir = project_dir / "chapters"
 
     # Incremental state: skip already-covered segments from earlier JSON exports unless --overwrite

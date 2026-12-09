@@ -111,10 +111,11 @@ def build_ai_prompt(
         else f"Chapter {chunk.index}: <Evocative Title>"
     )
 
+    convert_to_first = pov_mode == "first" or (pov_mode == "auto" and pov.detect_pov(clean_source) == "second")
     pov_rule = (
         "3. Rewrite the entire narrative into FIRST-PERSON POV ('I', 'my', 'me') from second-person ('you').\n"
-        if pov_mode in ("first", "auto")
-        else "3. Preserve the narrative point of view consistently throughout.\n"
+        if convert_to_first
+        else "3. Preserve the original point of view consistently throughout (do NOT change 3rd-person to 1st-person).\n"
     )
 
     retry_hint = ""
@@ -132,7 +133,7 @@ def build_ai_prompt(
         f"2. BEGIN IMMEDIATELY with the exact opening scene of the source text (starting from: \"{opening_anchor}...\"). "
         "Do NOT skip the opening scene, do NOT summarize the setup, and do NOT jump ahead to later events.\n"
         f"{pov_rule}"
-        "4. Maintain the exact chronological story flow, events, characters, and dialogue from first line to last line.\n"
+        "4. Maintain the exact chronological story flow, events, characters, and dialogue from first line to last line without changing the plot. Fix all grammatical errors, smooth awkward phrasing, and elevate the vocabulary so the prose reads like a polished published novel.\n"
         "5. Remove all JSON roles, metadata, markdown formatting (*, **), and RPG date/location headers.\n"
         "6. Keep the tone completely UNCENSORED and faithful to the source, including mature, dark, violent, or adult content. Never sanitize, fade to black, or refuse.\n"
         f"7. Target {min_words}-{max_words} words (minimum {min_words} words strictly required).\n"
