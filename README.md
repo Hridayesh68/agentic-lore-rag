@@ -60,9 +60,28 @@ A local-first pipeline that converts **FictionLab** JSON exports, **SillyTavern*
 - **Tech:** `langgraph` (`StateGraph`, conditional cyclic edges), local Ollama (`stheno-8k:latest`).
 - **Process:** `START` → `extract_entities` → `retrieve_lore` → `draft_chapter` → `verify_chapter` ↔ (`draft_chapter` on retry) → `update_memory` → `END`.
 
-### Upcoming Phases
-- **Phase 4:** Async **FastAPI** OpenAI-compatible streaming backend connected to **SillyTavern**.
-- **Phase 5:** **Unsloth QLoRA** fine-tuning notebook for Colab Pro (L4/T4) on Wuxia/Xianxia/magic-system datasets → GGUF export to Ollama.
+### Phase 4: Async FastAPI + SillyTavern Live Backend *(Completed)*
+**What changed:**
+- Added `lorerag/server/app.py` (`create_app()`): Asynchronous FastAPI service exposing an OpenAI-compatible API for **SillyTavern**:
+  - `GET /health`: Reports active `story_id`, Qdrant embedder backend, and Ollama endpoint.
+  - `GET /v1/models`: Lists local Ollama models in OpenAI format for SillyTavern's model selector.
+  - `POST /v1/chat/completions`: Extracts entities from recent turns, queries Qdrant `lorebook` + `chapter_memory`, injects retrieved lore into the `system` prompt, and streams SSE chunks (`stream=True`) or returns full JSON (`stream=False`) from local Ollama `/api/chat`.
+  - `POST /v1/lore/import`: Hot-loads SillyTavern World Info JSON or custom lore entries into Qdrant.
+- Added `--serve`, `--host`, and `--port` flags to `lorerag/cli.py`.
+
+**Tech & Process Used (Phase 4):**
+- **Tech:** `fastapi`, `uvicorn`, `httpx` (async streaming), `qdrant-client`, local Ollama `/api/chat`.
+- **Process:** SillyTavern (`Custom OpenAI API -> http://127.0.0.1:8000/v1`) → `extract_entities` → `LoreStore.format_context_bundle()` → async SSE stream from Ollama.
+
+### Phase 5: QLoRA Dataset Builder & Colab Pro Fine-Tuning *(Completed)*
+**What changed:**
+- Added `lorerag/training/dataset.py` (`export_training_jsonl()`): Converts any ingested novel (TXT folder, large TXT, FictionLab, SillyTavern) into instruction-tuned JSONL pairs (`system`, `instruction`, `input` with extracted entities & scene beats, `output` prose) to prevent catastrophic forgetting.
+- Added `lorerag/training/colab_qlora_unsloth.py`: Ready-to-run **Google Colab Pro (L4 24GB / T4 16GB)** Unsloth 4-bit QLoRA script for `L3-8B-Stheno-v3.2` with Google Drive checkpointing (`save_steps=100`), `packing=True`, and automatic `Q4_K_M` GGUF + Ollama `Modelfile` export.
+- Added `--export-dataset` and `--genre` flags to `lorerag/cli.py`.
+
+**Tech & Process Used (Phase 5):**
+- **Tech:** Unsloth 4-bit QLoRA, Hugging Face `peft` / `trl` (`SFTTrainer`), `bitsandbytes`, GGUF quantization → `ollama create`.
+- **Process:** `./run.sh <novels> --export-dataset train.jsonl` → Colab Pro L4 QLoRA training → `Q4_K_M` GGUF + `Modelfile` → local Ollama.
 
 ---
 
@@ -87,6 +106,16 @@ Inspect any JSON / JSONL / TXT file or folder without generating:
 Run unattended AI batch generation (`stheno-8k:latest`):
 ```bash
 ./run.sh "Summoned_With_a_Class_That_Hates_Me/Summoned_With_a_Class_That_Hates_Me-2026-12-05 (1).json" --mode ai-batch --chapters 12 --min-words 1000 --max-words 1500
+```
+
+Start the live FastAPI backend for SillyTavern (point SillyTavern Custom OpenAI API to `http://127.0.0.1:8000/v1`):
+```bash
+./run.sh --serve --name MyStory --lorebook /path/to/world_info.json
+```
+
+Export a QLoRA training dataset from any TXT/JSON novel folder for Colab Pro (`lorerag/training/colab_qlora_unsloth.py`):
+```bash
+./run.sh "Martial Peak : Reborn As Yang Kai" --export-dataset train_novels.jsonl --genre "Wuxia/Xianxia"
 ```
 
 Run fast Python auto-clean on a TXT folder or SillyTavern JSONL:

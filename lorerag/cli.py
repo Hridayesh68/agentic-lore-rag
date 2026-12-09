@@ -71,6 +71,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--embed-model", default="nomic-embed-text", help="Ollama embedding model (default: nomic-embed-text)")
     p.add_argument("--no-rag", action="store_true", help="Disable Qdrant Lore-RAG and chapter memory")
 
+    # Phase 4 (FastAPI SillyTavern Server) & Phase 5 (QLoRA Dataset Export)
+    p.add_argument("--serve", action="store_true", help="Start async FastAPI server for SillyTavern (/v1/chat/completions)")
+    p.add_argument("--host", default="127.0.0.1", help="FastAPI bind host (default: 127.0.0.1)")
+    p.add_argument("--port", type=int, default=8000, help="FastAPI bind port (default: 8000)")
+    p.add_argument("--export-dataset", help="Export ingested novel(s) to QLoRA training JSONL path")
+    p.add_argument("--genre", default="Wuxia/Xianxia/Fantasy", help="Genre tag for exported QLoRA dataset")
+
     p.add_argument("--model", default=llm.DEFAULT_MODEL, help=f"Ollama model (default: {llm.DEFAULT_MODEL})")
     p.add_argument("--ollama-url", default=llm.DEFAULT_URL, help=f"Ollama base URL (default: {llm.DEFAULT_URL})")
     p.add_argument("--overwrite", action="store_true", help="Overwrite existing chapter files")
@@ -120,8 +127,39 @@ def _init_rag(args: argparse.Namespace, doc, story_slug: str, out_dir: Path):
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
 
+    # Phase 4: Live FastAPI + SillyTavern backend
+    if args.serve:
+        import uvicorn
+        from lorerag.rag import LoreStore
+        from lorerag.server import create_app
+
+        story_slug = slugify(args.name or "sillytavern_live")
+        db_path = Path(os.path.expanduser(args.db)).resolve() if args.db else NOVELS_ROOT / story_slug / "qdrant_db"
+        store = None
+        if not args.no_rag:
+            store = LoreStore(
+                db_path=db_path,
+                story_id=story_slug,
+                embed_model=args.embed_model,
+                ollama_url=args.ollama_url,
+            )
+            if args.lorebook:
+                lp = Path(os.path.expanduser(args.lorebook)).resolve()
+                if lp.is_file():
+                    n = store.import_lorebook_json(lp)
+                    print(f"Imported {n} lorebook entries from {lp.name}")
+
+        app = create_app(store, ollama_url=args.ollama_url, default_model=args.model)
+        print("=" * 64)
+        print(f"  Agentic Lore-RAG FastAPI Server (SillyTavern OpenAI API)")
+        print(f"  URL: http://{args.host}:{args.port}/v1  |  Model: {args.model}")
+        print(f"  Story DB: {story_slug} ({db_path})")
+        print("=" * 64)
+        uvicorn.run(app, host=args.host, port=args.port)
+        return 0
+
     print("=" * 64)
-    print("  Agentic Lore-RAG — Universal Novel Pipeline (Phases 1-3)")
+    print("  Agentic Lore-RAG — Universal Novel Pipeline (Phases 1-5)")
     print("=" * 64)
 
     raw_inputs = args.inputs
@@ -130,6 +168,20 @@ def main(argv: list[str] | None = None) -> int:
             print("Error: input path required in --non-interactive mode.", file=sys.stderr)
             return 1
         raw_inputs = _parse_paths_input(_prompt("Path to JSON / JSONL / TXT file or chapter folder"))
+
+    # Phase 5: QLoRA JSONL dataset export
+    if args.export_dataset:
+        from lorerag.training import export_training_jsonl
+        count, out_path = export_training_jsonl(
+            raw_inputs,
+            args.export_dataset,
+            min_words=args.min_words or 800,
+            max_words=args.max_words or 1500,
+            genre_tag=args.genre,
+            recursive=args.recursive,
+        )
+        print(f"Exported {count} QLoRA training record(s) to: {out_path}")
+        return 0
 
     try:
         doc = load_source(
